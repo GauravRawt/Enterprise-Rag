@@ -15,6 +15,7 @@ class HealthResponse(BaseModel):
     environment: str
     database: Dict[str, Any]
     vector_store: Dict[str, Any]
+    components: Dict[str, Dict[str, Any]] = {}
     plugins: Dict[str, Dict[str, Any]]
 
 

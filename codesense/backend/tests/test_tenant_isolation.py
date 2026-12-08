@@ -110,8 +110,12 @@ def test_pgvector_store_strict_tenant_vector_isolation(client):
             ("doc_b", t_b["id"], src_b.id, "secret_b.py", "h2", "python", 50, 1, "{}", "2026-01-01T00:00:00+00:00"),
         )
 
-    constant_embed = lambda texts: np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (len(texts), 1))
-    store = PgVectorStore(db=container.db, embedding_dim=4, embed_fn=constant_embed)
+    # Vectors must match the configured column width: PostgreSQL enforces vector(EMBEDDING_DIM)
+    dim = container.settings.embedding_dim
+    unit = np.zeros((1, dim), dtype=np.float32)
+    unit[0, 0] = 1.0
+    constant_embed = lambda texts: np.tile(unit, (len(texts), 1))
+    store = PgVectorStore(db=container.db, embedding_dim=dim, embed_fn=constant_embed)
 
     store.upsert_chunks(
         t_a["id"],

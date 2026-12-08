@@ -56,6 +56,18 @@ class DBConnectionWrapper:
         cur.execute(q, p)
         return cur
 
+    def executemany(self, sql: str, param_rows: Sequence[Sequence[Any]]) -> None:
+        """Execute one parameterized statement for many rows (bulk inserts)."""
+        if not param_rows:
+            return
+        if self.dialect == "sqlite":
+            converted_sql = sql.replace("%s", "?")
+            rows = [tuple(_serialize_param_sqlite(p) for p in row) for row in param_rows]
+            self._conn.executemany(converted_sql, rows)
+            return
+        with self._conn.cursor() as cur:
+            cur.executemany(sql, param_rows)
+
     def fetchone(self, sql: str, params: Optional[Sequence[Any]] = None) -> Optional[Dict[str, Any]]:
         cur = self.execute(sql, params)
         row = cur.fetchone()
@@ -130,9 +142,14 @@ class DatabaseManager:
             open=True,
             timeout=5.0,
         )
-        # Verify connectivity eagerly
-        with pool.connection(timeout=5.0) as conn:
-            conn.execute("SELECT 1")
+        # Verify connectivity eagerly. On failure close the pool, otherwise its background workers
+        # keep retrying (and logging) forever even after we fall back to SQLite.
+        try:
+            with pool.connection(timeout=5.0) as conn:
+                conn.execute("SELECT 1")
+        except Exception:
+            pool.close()
+            raise
 
         self._pool = pool
         self.dialect = "postgresql"
@@ -156,7 +173,9 @@ class DatabaseManager:
         logger.info("Connected to SQLite fallback/test database", extra={"path": target})
 
     def init_schema(self) -> None:
-        """Create pgvector extension and all tables idempotently."""
+        """Create pgvector extension and all tables idempotently, then apply additive migrations."""
+        from app.db.migrations import apply_migrations
+
         if self.dialect == "postgresql":
             from pgvector.psycopg import register_vector
 
@@ -164,6 +183,7 @@ class DatabaseManager:
             with self.transaction() as db:
                 for stmt in statements:
                     db.execute(stmt)
+                apply_migrations(db)
                 # Ensure pgvector adapter is registered on active connection after extension creation
                 register_vector(db._conn)
             self.pgvector_enabled = True
@@ -176,6 +196,7 @@ class DatabaseManager:
             with self.transaction() as db:
                 for stmt in statements:
                     db.execute(stmt)
+                apply_migrations(db)
             logger.info("Initialized SQLite mirror schema")
 
     @contextmanager

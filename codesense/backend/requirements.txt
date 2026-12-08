@@ -17,10 +17,13 @@ PyJWT>=2.9.0
 
 # Retrieval, Embeddings & Parsing
 fastembed>=0.4.0
-rank-bm25>=0.2.2
 numpy>=1.26.0
 gitpython>=3.1.43
 requests>=2.32.0
+networkx>=3.2
+pypdf>=4.2.0
+# Legacy v2.0 entrypoint only (main.py / retrieval/): v3.0 uses app/plugins/keyword_search/bm25_store.py
+rank-bm25>=0.2.2
 
 # Frontend
 streamlit>=1.36.0

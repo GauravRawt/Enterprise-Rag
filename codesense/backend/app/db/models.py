@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -32,6 +33,17 @@ class JobStatus(str, Enum):
     INDEXING_GRAPH = "INDEXING_GRAPH"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
+
+
+class SourceStatus(str, Enum):
+    PENDING = "pending"
+    INDEXING = "indexing"
+    READY = "ready"
+    FAILED = "failed"
+    DELETING = "deleting"
+
+
+TERMINAL_JOB_STATUSES = frozenset({JobStatus.COMPLETED, JobStatus.FAILED})
 
 
 class Tenant(BaseModel):
@@ -110,8 +122,73 @@ class IngestionJob(BaseModel):
     message: str = ""
     error_detail: Optional[str] = None
     created_by: Optional[str] = None
+    config: Dict[str, Any] = Field(default_factory=dict)
+    stats: Dict[str, Any] = Field(default_factory=dict)
+    retry_count: int = 0
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in TERMINAL_JOB_STATUSES
+
+
+class CanonicalDocument(BaseModel):
+    """Source-agnostic normalized document emitted by every `ISourceAdapter`."""
+
+    path: str
+    content: str
+    language: str = "text"
+    doc_type: Literal["code", "document"] = "code"
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def content_hash(self) -> str:
+        return hashlib.sha256(self.content.encode("utf-8", errors="replace")).hexdigest()
+
+
+class SourceFetchResult(BaseModel):
+    """Full current document set of a source plus source-level metadata (commit, ecosystem, ...)."""
+
+    documents: List[CanonicalDocument] = Field(default_factory=list)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+    skipped: List[Dict[str, str]] = Field(default_factory=list)
+
+
+class GraphNodeType(str, Enum):
+    SOURCE = "Source"
+    FILE = "File"
+    MODULE = "Module"
+    CLASS = "Class"
+    FUNCTION = "Function"
+    DOC_SECTION = "DocSection"
+
+
+class GraphEdgeType(str, Enum):
+    CONTAINS = "CONTAINS"
+    IMPORTS = "IMPORTS"
+    CALLS = "CALLS"
+    INHERITS = "INHERITS"
+    NEXT_CHUNK = "NEXT_CHUNK"
+
+
+class GraphNode(BaseModel):
+    node_id: str
+    node_type: GraphNodeType
+    name: str
+    file_path: Optional[str] = None
+    start_line: Optional[int] = None
+    end_line: Optional[int] = None
+    properties: Dict[str, Any] = Field(default_factory=dict)
+
+
+class GraphEdge(BaseModel):
+    src: str
+    dst: str
+    edge_type: GraphEdgeType
+    properties: Dict[str, Any] = Field(default_factory=dict)
 
 
 class ChatSession(BaseModel):
