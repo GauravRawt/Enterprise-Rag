@@ -83,6 +83,17 @@ class Settings(BaseSettings):
     huggingfacehub_api_token: str = ""
     ollama_base_url: str = "http://localhost:11434"
 
+    # Phase 3: Retrieval, Semantic Cache, Context & Memory
+    semantic_cache_enabled: bool = True
+    semantic_cache_threshold: float = Field(default=0.92, ge=0.5, le=1.0)
+    semantic_cache_ttl_seconds: int = Field(default=86400, ge=1)
+    reranker_enabled: bool = True
+    reranker_model: str = "ms-marco-TinyBERT-L-2-v2"
+    stm_window_turns: int = Field(default=6, ge=1, le=50)
+    stm_compaction_threshold: int = Field(default=10, ge=2, le=200)
+    ltm_max_items: int = Field(default=8, ge=1, le=50)
+    default_top_k: int = Field(default=5, ge=1, le=30)
+
     @field_validator("log_level")
     @classmethod
     def _normalize_log_level(cls, value: str) -> str:

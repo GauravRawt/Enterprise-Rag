@@ -54,6 +54,8 @@ def test_settings(tmp_path: Path) -> Settings:
         embedding_provider="hash",
         ingestion_executor="inline",
         allow_local_repo_paths=True,
+        # Phase 3: avoid downloading FlashRank weights in unit tests
+        reranker_enabled=False,
     )
 
 
@@ -239,3 +241,66 @@ def make_pdf(pages: list) -> bytes:
         out += f"{off:010d} 00000 n \n".encode()
     out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
     return bytes(out)
+
+
+# --------------------------------------------------------------------------- Phase 3 helpers
+class FakeLLM:
+    """Deterministic ILLMProvider stand-in that records calls and returns scripted responses."""
+
+    def __init__(self, response_text: str = "Mocked grounded answer.", provider_name: str = "fake_llm"):
+        self.response_text = response_text
+        self.provider_name = provider_name
+        self.calls: list[dict] = []
+
+    def get_active_provider(self) -> str:
+        return self.provider_name
+
+    def get_active_model(self) -> str:
+        return "gpt-4o-mini"
+
+    def complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.1) -> str:
+        self.calls.append({"mode": "complete", "system_prompt": system_prompt, "user_prompt": user_prompt})
+        return self.response_text
+
+    def stream_complete(self, system_prompt: str, user_prompt: str, temperature: float = 0.1):
+        self.calls.append({"mode": "stream", "system_prompt": system_prompt, "user_prompt": user_prompt})
+        words = self.response_text.split(" ")
+        for idx, w in enumerate(words):
+            yield w + (" " if idx < len(words) - 1 else "")
+
+    def health_check(self) -> Dict:
+        return {"status": "healthy", "provider": self.provider_name}
+
+
+def parse_sse_events(raw_text: str) -> list[dict]:
+    """Parse standard SSE response text into `[{"event": ..., "data": <parsed json>}, ...]`."""
+    import json
+
+    events = []
+    cur_event = None
+    cur_data = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.rstrip("\r")
+        if not line:
+            if cur_event is not None or cur_data:
+                data_str = "\n".join(cur_data)
+                try:
+                    parsed = json.loads(data_str)
+                except Exception:
+                    parsed = data_str
+                events.append({"event": cur_event or "message", "data": parsed})
+                cur_event = None
+                cur_data = []
+            continue
+        if line.startswith("event:"):
+            cur_event = line[6:].strip()
+        elif line.startswith("data:"):
+            cur_data.append(line[5:].strip())
+    if cur_event is not None or cur_data:
+        data_str = "\n".join(cur_data)
+        try:
+            parsed = json.loads(data_str)
+        except Exception:
+            parsed = data_str
+        events.append({"event": cur_event or "message", "data": parsed})
+    return events

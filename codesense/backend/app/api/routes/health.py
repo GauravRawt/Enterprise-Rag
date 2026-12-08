@@ -41,6 +41,7 @@ def health_check(container=Depends(get_container)) -> HealthResponse:
     components = {
         "keyword_search": container.plugins.get("keyword_search").health_check(),
         "graph_store": container.plugins.get("graph_store").health_check(),
+        "llm_provider": container.plugins.get("llm_provider").health_check(),
         "ingestion": {
             "status": "healthy",
             "executor": container.settings.ingestion_executor,

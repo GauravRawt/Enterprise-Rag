@@ -9,11 +9,15 @@ from app.config import Settings, get_settings
 from app.db.database import DatabaseManager
 from app.db.repositories import (
     AuditLogRepository,
+    ChatMessageRepository,
+    ChatSessionRepository,
     ChunkRepository,
     DataSourceRepository,
     DocumentRepository,
     GraphRepository,
     IngestionJobRepository,
+    LongTermMemoryRepository,
+    QueryMetricRepository,
     SemanticCacheRepository,
     TenantRepository,
     UserRepository,
@@ -23,14 +27,27 @@ from app.plugins.adapters.document_upload_adapter import DocumentUploadAdapter
 from app.plugins.adapters.github_adapter import GitHubRepoAdapter
 from app.plugins.graph_db.networkx_graph import NetworkXGraphStore
 from app.plugins.keyword_search.bm25_store import BM25KeywordStore
+from app.plugins.llm.basic_gateway import BasicLLMGateway
 from app.plugins.registry import PluginRegistry
 from app.plugins.vector_db.pgvector_store import PgVectorStore
 from app.services.audit_service import AuditService
 from app.services.auth_service import AuthService
+from app.services.context.context_assembler import ContextAssembler
+from app.services.context.token_budget import TokenBudgetManager, TokenCounter
 from app.services.ingestion.async_pipeline import IngestionPipeline
 from app.services.ingestion.embedders import build_embedder
 from app.services.ingestion.job_manager import JobManager
+from app.services.memory.ltm_service import LTMService
+from app.services.memory.stm_service import STMService
+from app.services.rag_agent.intent_classifier import IntentClassifier
+from app.services.rag_agent.orchestrator import RAGOrchestrator
+from app.services.rag_agent.retrieval_planner import RetrievalPlanner
+from app.services.rag_agent.sub_agents import GraphSubAgent, VectorSubAgent
 from app.services.retrieval.graph_retriever import GraphRetriever
+from app.services.retrieval.hybrid_retriever import HybridRetriever
+from app.services.retrieval.query_rewriter import QueryRewriter
+from app.services.retrieval.reranker import FlashRankReranker
+from app.services.retrieval.semantic_cache import SemanticCache
 from app.services.source_service import SourceService
 
 logger = get_logger(__name__)
@@ -53,6 +70,10 @@ class Container:
         self.job_repo = IngestionJobRepository(self.db)
         self.graph_repo = GraphRepository(self.db)
         self.semantic_cache_repo = SemanticCacheRepository(self.db)
+        self.session_repo = ChatSessionRepository(self.db)
+        self.message_repo = ChatMessageRepository(self.db)
+        self.ltm_repo = LongTermMemoryRepository(self.db)
+        self.metric_repo = QueryMetricRepository(self.db)
 
         self.audit_service = AuditService(self.audit_repo)
         self.auth_service = AuthService(
@@ -68,6 +89,7 @@ class Container:
         # Shared by chunk indexing (Phase 2) and the semantic cache (Phase 3)
         self.embedder = build_embedder(self.settings)
         self.plugins = PluginRegistry()
+        self.llm_gateway = BasicLLMGateway(self.settings)
 
         self.ingestion_pipeline = IngestionPipeline(
             settings=self.settings,
@@ -95,6 +117,62 @@ class Container:
             audit_service=self.audit_service,
         )
         self.graph_retriever = GraphRetriever(self.plugins)
+
+        # Phase 3: Retrieval, Semantic Cache, Context, Two-Tier Memory & Agentic Orchestrator
+        self.reranker = FlashRankReranker(
+            model_name=self.settings.reranker_model,
+            enabled=self.settings.reranker_enabled,
+            cache_dir=str(self.settings.storage_path / "cache"),
+        )
+        self.hybrid_retriever = HybridRetriever(
+            plugins=self.plugins,
+            reranker=self.reranker,
+        )
+        self.semantic_cache = SemanticCache(
+            settings=self.settings,
+            repo=self.semantic_cache_repo,
+            embedder=self.embedder,
+        )
+        self.token_counter = TokenCounter()
+        self.token_budget_manager = TokenBudgetManager(counter=self.token_counter)
+        self.context_assembler = ContextAssembler(counter=self.token_counter)
+        self.stm_service = STMService(
+            settings=self.settings,
+            session_repo=self.session_repo,
+            message_repo=self.message_repo,
+            llm_provider=self.llm_gateway,
+        )
+        self.ltm_service = LTMService(
+            settings=self.settings,
+            repo=self.ltm_repo,
+        )
+        self.query_rewriter = QueryRewriter(llm_provider=self.llm_gateway)
+        self.intent_classifier = IntentClassifier(
+            graph_retriever=self.graph_retriever,
+            document_repo=self.document_repo,
+            llm_provider=self.llm_gateway,
+        )
+        self.retrieval_planner = RetrievalPlanner(
+            settings=self.settings,
+            query_rewriter=self.query_rewriter,
+        )
+        self.vector_sub_agent = VectorSubAgent(self.hybrid_retriever)
+        self.graph_sub_agent = GraphSubAgent(self.graph_retriever, self.chunk_repo)
+        self.rag_orchestrator = RAGOrchestrator(
+            settings=self.settings,
+            plugins=self.plugins,
+            source_repo=self.source_repo,
+            metric_repo=self.metric_repo,
+            intent_classifier=self.intent_classifier,
+            retrieval_planner=self.retrieval_planner,
+            vector_sub_agent=self.vector_sub_agent,
+            graph_sub_agent=self.graph_sub_agent,
+            semantic_cache=self.semantic_cache,
+            token_budget_manager=self.token_budget_manager,
+            context_assembler=self.context_assembler,
+            stm_service=self.stm_service,
+            ltm_service=self.ltm_service,
+        )
         self._started = False
 
     def startup(self) -> None:
@@ -156,6 +234,7 @@ class Container:
         uploads = DocumentUploadAdapter(s)
         self.plugins.register("source_adapter", github.source_type, github, set_active=True)
         self.plugins.register("source_adapter", uploads.source_type, uploads)
+        self.plugins.register("llm_provider", "basic", self.llm_gateway, set_active=True)
 
         # Optional backends (qdrant / neo4j / pg_tsvector) are registered by their plugin modules
         # when implemented; until then fail fast with a clear message instead of at first request.

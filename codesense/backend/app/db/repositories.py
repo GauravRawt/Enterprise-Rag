@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
 
 from app.db.database import DatabaseManager
 from app.db.models import (
     TERMINAL_JOB_STATUSES,
     AuditLog,
+    ChatMessage,
+    ChatSession,
     DataSource,
     DocumentRecord,
     GraphEdge,
     GraphNode,
     IngestionJob,
     JobStatus,
+    LongTermMemory,
+    QueryMetric,
     SourceStatus,
     SourceType,
     Tenant,
@@ -895,14 +903,164 @@ class GraphRepository:
             return int(cur.rowcount or 0)
 
 
+def _format_pgvector_literal(vec: List[float]) -> str:
+    return "[" + ",".join(f"{float(v):.8f}" for v in vec) + "]"
+
+
 class SemanticCacheRepository:
     """
-    Minimal Phase 2 access to `semantic_cache`: invalidation when a source changes.
-    Phase 3 adds lookup/insert (pgvector HNSW similarity) on top of this repository.
+    Tenant- and source-scoped `semantic_cache` persistence.
+    Uses PostgreSQL pgvector HNSW cosine operator (`<=>`) in Postgres mode and
+    NumPy cosine similarity in SQLite test/fallback mode.
     """
 
     def __init__(self, db: DatabaseManager):
         self.db = db
+
+    def insert(
+        self,
+        tenant_id: str,
+        source_id: str,
+        query_text: str,
+        query_embedding: List[float],
+        response_payload: Dict[str, Any],
+        entry_id: Optional[str] = None,
+    ) -> str:
+        cid = entry_id or f"sc_{uuid.uuid4().hex[:14]}"
+        now = _iso_now()
+        payload_json = json.dumps(response_payload, ensure_ascii=False, default=str)
+        arr = np.asarray(query_embedding, dtype=np.float32)
+        norm = float(np.linalg.norm(arr))
+        if norm > 0:
+            arr = arr / norm
+        vec_list = arr.tolist()
+
+        with self.db.transaction() as conn:
+            if self.db.dialect == "postgresql":
+                conn.execute(
+                    """
+                    INSERT INTO semantic_cache (
+                        id, tenant_id, source_id, query_text, query_embedding,
+                        response_payload, hit_count, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s::vector, %s::jsonb, 0, %s)
+                    """,
+                    (cid, tenant_id, source_id, query_text, _format_pgvector_literal(vec_list), payload_json, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO semantic_cache (
+                        id, tenant_id, source_id, query_text, query_embedding,
+                        response_payload, hit_count, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, 0, %s)
+                    """,
+                    (cid, tenant_id, source_id, query_text, json.dumps(vec_list), payload_json, now),
+                )
+        return cid
+
+    def lookup(
+        self,
+        tenant_id: str,
+        source_id: str,
+        query_embedding: List[float],
+        threshold: float = 0.92,
+        ttl_seconds: int = 86400,
+    ) -> Optional[Dict[str, Any]]:
+        q_arr = np.asarray(query_embedding, dtype=np.float32)
+        q_norm = float(np.linalg.norm(q_arr))
+        if q_norm > 0:
+            q_arr = q_arr / q_norm
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=ttl_seconds)
+
+        if self.db.dialect == "postgresql":
+            vec_literal = _format_pgvector_literal(q_arr.tolist())
+            with self.db.connection() as conn:
+                row = conn.fetchone(
+                    """
+                    SELECT
+                        id, tenant_id, source_id, query_text, response_payload, hit_count, created_at,
+                        1 - (query_embedding <=> %s::vector) AS similarity
+                    FROM semantic_cache
+                    WHERE tenant_id = %s AND source_id = %s AND created_at >= %s
+                    ORDER BY query_embedding <=> %s::vector ASC
+                    LIMIT 1
+                    """,
+                    (vec_literal, tenant_id, source_id, cutoff.isoformat(), vec_literal),
+                )
+            if not row:
+                return None
+            similarity = float(row["similarity"])
+            if similarity < threshold:
+                return None
+            return {
+                "id": row["id"],
+                "tenant_id": row["tenant_id"],
+                "source_id": row["source_id"],
+                "query_text": row["query_text"],
+                "response_payload": _parse_json_field(row["response_payload"], {}),
+                "hit_count": int(row["hit_count"]),
+                "similarity": round(similarity, 6),
+                "created_at": _parse_dt(row["created_at"]),
+            }
+
+        # SQLite fallback: NumPy cosine similarity strictly scoped by (tenant_id, source_id)
+        with self.db.connection() as conn:
+            rows = conn.fetchall(
+                """
+                SELECT id, tenant_id, source_id, query_text, query_embedding,
+                       response_payload, hit_count, created_at
+                FROM semantic_cache
+                WHERE tenant_id = %s AND source_id = %s
+                """,
+                (tenant_id, source_id),
+            )
+
+        best_row: Optional[Dict[str, Any]] = None
+        best_sim = -1.0
+        for r in rows:
+            created_dt = _parse_dt(r["created_at"])
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=timezone.utc)
+            if created_dt < cutoff:
+                continue
+            raw_emb = r.get("query_embedding")
+            if not raw_emb:
+                continue
+            vec = np.asarray(
+                json.loads(raw_emb) if isinstance(raw_emb, str) else raw_emb,
+                dtype=np.float32,
+            )
+            if vec.shape != q_arr.shape:
+                continue
+            norm = float(np.linalg.norm(vec))
+            if norm > 0:
+                vec = vec / norm
+            sim = float(np.dot(q_arr, vec))
+            if sim > best_sim:
+                best_sim = sim
+                best_row = r
+
+        if best_row is None or best_sim < threshold:
+            return None
+        return {
+            "id": best_row["id"],
+            "tenant_id": best_row["tenant_id"],
+            "source_id": best_row["source_id"],
+            "query_text": best_row["query_text"],
+            "response_payload": _parse_json_field(best_row["response_payload"], {}),
+            "hit_count": int(best_row["hit_count"]),
+            "similarity": round(best_sim, 6),
+            "created_at": _parse_dt(best_row["created_at"]),
+        }
+
+    def touch(self, tenant_id: str, entry_id: str) -> None:
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE semantic_cache SET hit_count = hit_count + 1 WHERE tenant_id = %s AND id = %s",
+                (tenant_id, entry_id),
+            )
 
     def delete_by_source(self, tenant_id: str, source_id: str) -> int:
         with self.db.transaction() as conn:
@@ -919,3 +1077,367 @@ class SemanticCacheRepository:
                 (tenant_id, source_id),
             )
         return int(row["n"]) if row else 0
+
+
+class ChatSessionRepository:
+    """Strictly (tenant_id, user_id)-scoped chat session persistence."""
+
+    def __init__(self, db: DatabaseManager):
+        self.db = db
+
+    @staticmethod
+    def _row_to_session(row: Dict[str, Any]) -> ChatSession:
+        return ChatSession(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            user_id=row["user_id"],
+            source_id=row.get("source_id"),
+            title=row["title"],
+            rolling_summary=row.get("rolling_summary") or "",
+            turn_count=int(row.get("turn_count") or 0),
+            created_at=_parse_dt(row["created_at"]),
+            updated_at=_parse_dt(row["updated_at"]),
+        )
+
+    def create(
+        self,
+        tenant_id: str,
+        user_id: str,
+        source_id: Optional[str] = None,
+        title: str = "New Chat",
+        session_id: Optional[str] = None,
+    ) -> ChatSession:
+        sid = session_id or f"ses_{uuid.uuid4().hex[:14]}"
+        now = _iso_now()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_sessions (
+                    id, tenant_id, user_id, source_id, title, rolling_summary,
+                    turn_count, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, 0, %s, %s)
+                """,
+                (sid, tenant_id, user_id, source_id, title, "", now, now),
+            )
+        return self.get(tenant_id, user_id, sid)  # type: ignore[return-value]
+
+    def get(self, tenant_id: str, user_id: str, session_id: str) -> Optional[ChatSession]:
+        with self.db.connection() as conn:
+            row = conn.fetchone(
+                "SELECT * FROM chat_sessions WHERE tenant_id = %s AND user_id = %s AND id = %s",
+                (tenant_id, user_id, session_id),
+            )
+        return self._row_to_session(row) if row else None
+
+    def list_by_user(self, tenant_id: str, user_id: str, limit: int = 50) -> List[ChatSession]:
+        with self.db.connection() as conn:
+            rows = conn.fetchall(
+                """
+                SELECT * FROM chat_sessions
+                WHERE tenant_id = %s AND user_id = %s
+                ORDER BY updated_at DESC
+                LIMIT %s
+                """,
+                (tenant_id, user_id, limit),
+            )
+        return [self._row_to_session(r) for r in rows]
+
+    def update(
+        self,
+        tenant_id: str,
+        user_id: str,
+        session_id: str,
+        *,
+        rolling_summary: Optional[str] = None,
+        turn_count: Optional[int] = None,
+        title: Optional[str] = None,
+        source_id: Optional[str] = None,
+    ) -> Optional[ChatSession]:
+        existing = self.get(tenant_id, user_id, session_id)
+        if existing is None:
+            return None
+        new_summary = existing.rolling_summary if rolling_summary is None else rolling_summary
+        new_turns = existing.turn_count if turn_count is None else turn_count
+        new_title = existing.title if title is None else title
+        new_source = existing.source_id if source_id is None else source_id
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE chat_sessions
+                SET rolling_summary = %s, turn_count = %s, title = %s, source_id = %s, updated_at = %s
+                WHERE tenant_id = %s AND user_id = %s AND id = %s
+                """,
+                (new_summary, new_turns, new_title, new_source, _iso_now(), tenant_id, user_id, session_id),
+            )
+        return self.get(tenant_id, user_id, session_id)
+
+    def delete(self, tenant_id: str, user_id: str, session_id: str) -> bool:
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM chat_sessions WHERE tenant_id = %s AND user_id = %s AND id = %s",
+                (tenant_id, user_id, session_id),
+            )
+            return bool(cur.rowcount and cur.rowcount > 0)
+
+
+_MSG_SEQ = itertools.count(1)
+
+
+class ChatMessageRepository:
+    """Tenant- and session-scoped chat messages."""
+
+    def __init__(self, db: DatabaseManager):
+        self.db = db
+
+    @staticmethod
+    def _row_to_message(row: Dict[str, Any]) -> ChatMessage:
+        return ChatMessage(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            session_id=row["session_id"],
+            role=row["role"],
+            content=row["content"],
+            citations=_parse_json_field(row.get("citations"), []),
+            metadata=_parse_json_field(row.get("metadata"), {}),
+            created_at=_parse_dt(row["created_at"]),
+        )
+
+    def add(
+        self,
+        tenant_id: str,
+        session_id: str,
+        role: str,
+        content: str,
+        citations: Optional[List[Dict[str, Any]]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> ChatMessage:
+        # Lexicographically sortable ID ensures deterministic insertion order even on coarse OS clocks
+        mid = f"msg_{time.time_ns():020d}_{next(_MSG_SEQ):06d}_{uuid.uuid4().hex[:6]}"
+        now = _iso_now()
+        cits = citations or []
+        meta = metadata or {}
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_messages (id, tenant_id, session_id, role, content, citations, metadata, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    mid,
+                    tenant_id,
+                    session_id,
+                    role,
+                    content,
+                    json.dumps(cits, ensure_ascii=False, default=str),
+                    json.dumps(meta, ensure_ascii=False, default=str),
+                    now,
+                ),
+            )
+        return ChatMessage(
+            id=mid,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            role=role,
+            content=content,
+            citations=cits,
+            metadata=meta,
+            created_at=_parse_dt(now),
+        )
+
+    def list_by_session(self, tenant_id: str, session_id: str) -> List[ChatMessage]:
+        with self.db.connection() as conn:
+            rows = conn.fetchall(
+                """
+                SELECT * FROM chat_messages
+                WHERE tenant_id = %s AND session_id = %s
+                ORDER BY created_at ASC, id ASC
+                """,
+                (tenant_id, session_id),
+            )
+        return [self._row_to_message(r) for r in rows]
+
+
+class LongTermMemoryRepository:
+    """Strictly (tenant_id, user_id)-scoped durable user facts and preferences."""
+
+    def __init__(self, db: DatabaseManager):
+        self.db = db
+
+    @staticmethod
+    def _row_to_memory(row: Dict[str, Any]) -> LongTermMemory:
+        return LongTermMemory(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            user_id=row["user_id"],
+            memory_key=row["memory_key"],
+            memory_value=row["memory_value"],
+            category=row.get("category") or "preference",
+            confidence=float(row.get("confidence") or 1.0),
+            updated_at=_parse_dt(row["updated_at"]),
+        )
+
+    def upsert(
+        self,
+        tenant_id: str,
+        user_id: str,
+        memory_key: str,
+        memory_value: str,
+        category: str = "preference",
+        confidence: float = 1.0,
+    ) -> LongTermMemory:
+        mid = f"ltm_{uuid.uuid4().hex[:14]}"
+        now = _iso_now()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO long_term_memories (
+                    id, tenant_id, user_id, memory_key, memory_value, category, confidence, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, user_id, memory_key) DO UPDATE SET
+                    memory_value = excluded.memory_value,
+                    category = excluded.category,
+                    confidence = excluded.confidence,
+                    updated_at = excluded.updated_at
+                """,
+                (mid, tenant_id, user_id, memory_key, memory_value, category, float(confidence), now),
+            )
+        with self.db.connection() as conn:
+            row = conn.fetchone(
+                """
+                SELECT * FROM long_term_memories
+                WHERE tenant_id = %s AND user_id = %s AND memory_key = %s
+                """,
+                (tenant_id, user_id, memory_key),
+            )
+        return self._row_to_memory(row)  # type: ignore[arg-type]
+
+    def list_by_user(self, tenant_id: str, user_id: str, limit: int = 100) -> List[LongTermMemory]:
+        with self.db.connection() as conn:
+            rows = conn.fetchall(
+                """
+                SELECT * FROM long_term_memories
+                WHERE tenant_id = %s AND user_id = %s
+                ORDER BY updated_at DESC
+                LIMIT %s
+                """,
+                (tenant_id, user_id, limit),
+            )
+        return [self._row_to_memory(r) for r in rows]
+
+    def delete(self, tenant_id: str, user_id: str, memory_id: str) -> bool:
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM long_term_memories WHERE tenant_id = %s AND user_id = %s AND id = %s",
+                (tenant_id, user_id, memory_id),
+            )
+            return bool(cur.rowcount and cur.rowcount > 0)
+
+    def clear_user(self, tenant_id: str, user_id: str) -> int:
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM long_term_memories WHERE tenant_id = %s AND user_id = %s",
+                (tenant_id, user_id),
+            )
+            return int(cur.rowcount or 0)
+
+
+class QueryMetricRepository:
+    """Tenant-scoped telemetry for every RAG query execution."""
+
+    def __init__(self, db: DatabaseManager):
+        self.db = db
+
+    def create(
+        self,
+        *,
+        tenant_id: str,
+        user_id: Optional[str],
+        source_id: Optional[str],
+        intent: Optional[str],
+        strategy: Optional[str],
+        provider: Optional[str],
+        cache_hit: bool,
+        grounding_score: Optional[float],
+        prompt_tokens: int,
+        completion_tokens: int,
+        estimated_cost_usd: float,
+        latency_ms: float,
+    ) -> QueryMetric:
+        mid = f"qm_{uuid.uuid4().hex[:14]}"
+        now = _iso_now()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO query_metrics (
+                    id, tenant_id, user_id, source_id, intent, strategy, provider,
+                    cache_hit, grounding_score, prompt_tokens, completion_tokens,
+                    estimated_cost_usd, latency_ms, created_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    mid,
+                    tenant_id,
+                    user_id,
+                    source_id,
+                    intent,
+                    strategy,
+                    provider,
+                    bool(cache_hit),
+                    grounding_score,
+                    int(prompt_tokens),
+                    int(completion_tokens),
+                    float(estimated_cost_usd),
+                    float(latency_ms),
+                    now,
+                ),
+            )
+        return QueryMetric(
+            id=mid,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            source_id=source_id,
+            intent=intent,
+            strategy=strategy,
+            provider=provider,
+            cache_hit=cache_hit,
+            grounding_score=grounding_score,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            estimated_cost_usd=estimated_cost_usd,
+            latency_ms=latency_ms,
+            created_at=_parse_dt(now),
+        )
+
+    def list_by_tenant(self, tenant_id: str, limit: int = 100) -> List[QueryMetric]:
+        with self.db.connection() as conn:
+            rows = conn.fetchall(
+                """
+                SELECT * FROM query_metrics
+                WHERE tenant_id = %s
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (tenant_id, limit),
+            )
+        return [
+            QueryMetric(
+                id=r["id"],
+                tenant_id=r["tenant_id"],
+                user_id=r.get("user_id"),
+                source_id=r.get("source_id"),
+                intent=r.get("intent"),
+                strategy=r.get("strategy"),
+                provider=r.get("provider"),
+                cache_hit=bool(r.get("cache_hit")),
+                grounding_score=r.get("grounding_score"),
+                prompt_tokens=int(r.get("prompt_tokens") or 0),
+                completion_tokens=int(r.get("completion_tokens") or 0),
+                estimated_cost_usd=float(r.get("estimated_cost_usd") or 0.0),
+                latency_ms=float(r.get("latency_ms") or 0.0),
+                created_at=_parse_dt(r["created_at"]),
+            )
+            for r in rows
+        ]

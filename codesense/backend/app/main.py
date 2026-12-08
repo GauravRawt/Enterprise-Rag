@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.middleware.correlation_id import CorrelationIdMiddleware
 from app.api.middleware.rate_limit import RateLimitMiddleware
-from app.api.routes import admin, auth, graph, health, ingest, sources, tenants
+from app.api.routes import admin, auth, graph, health, ingest, query, sessions, sources, tenants
 from app.config import Settings, get_settings
 from app.container import Container
 
@@ -60,6 +60,8 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.include_router(ingest.router, prefix="/api/v1")
     app.include_router(sources.router, prefix="/api/v1")
     app.include_router(graph.router, prefix="/api/v1")
+    app.include_router(query.router, prefix="/api/v1")
+    app.include_router(sessions.router, prefix="/api/v1")
 
     return app
 
