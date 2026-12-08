@@ -42,6 +42,21 @@ class Settings(BaseSettings):
     keyword_backend: Literal["bm25", "pg_tsvector"] = "bm25"
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_dim: int = Field(default=384, ge=32, le=4096)
+    # fastembed = real ONNX model (downloads ~130MB once); hash = deterministic offline feature hashing
+    embedding_provider: Literal["fastembed", "hash"] = "fastembed"
+
+    # Async Ingestion Pipeline
+    # thread = bounded background ThreadPoolExecutor; inline = run synchronously (tests / debugging)
+    ingestion_executor: Literal["thread", "inline"] = "thread"
+    ingestion_max_workers: int = Field(default=2, ge=1, le=16)
+    max_upload_mb: int = Field(default=20, ge=1, le=500)
+    max_repo_files: int = Field(default=5000, ge=1, le=100000)
+    max_file_kb: int = Field(default=512, ge=1, le=10240)
+    max_source_total_mb: int = Field(default=200, ge=1, le=10240)
+    git_clone_depth: int = Field(default=1, ge=0, le=1000)
+    allowed_git_hosts: str = "github.com"
+    # Allows ingesting local filesystem git repos / file:// URLs. Keep false in any shared deployment.
+    allow_local_repo_paths: bool = False
 
     # JWT Authentication & Demo Seeding
     jwt_secret_key: str = "codesense-enterprise-dev-secret-key-change-in-prod-32bytes"
@@ -76,6 +91,10 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> List[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def allowed_git_host_list(self) -> List[str]:
+        return [h.strip().lower() for h in self.allowed_git_hosts.split(",") if h.strip()]
 
     @property
     def storage_path(self) -> Path:

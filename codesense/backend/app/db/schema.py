@@ -1,4 +1,8 @@
-"""PostgreSQL + pgvector DDL statements (plus SQLite mirror for zero-daemon local tests)."""
+"""PostgreSQL + pgvector DDL statements (plus SQLite mirror for zero-daemon local tests).
+
+Tables are created idempotently with `CREATE TABLE IF NOT EXISTS`; columns added after a table
+first shipped are back-filled on existing databases by `app.db.migrations.apply_migrations`.
+"""
 
 from __future__ import annotations
 
@@ -105,11 +109,43 @@ def get_postgres_schema_statements(embedding_dim: int = 384) -> List[str]:
             message TEXT NOT NULL DEFAULT '',
             error_detail TEXT,
             created_by TEXT,
+            config JSONB NOT NULL DEFAULT '{}'::jsonb,
+            stats JSONB NOT NULL DEFAULT '{}'::jsonb,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            started_at TIMESTAMPTZ,
+            finished_at TIMESTAMPTZ,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         """,
         "CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_tenant ON ingestion_jobs(tenant_id, created_at DESC);",
+        """
+        CREATE TABLE IF NOT EXISTS graph_nodes (
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            source_id TEXT NOT NULL REFERENCES data_sources(id) ON DELETE CASCADE,
+            node_id TEXT NOT NULL,
+            node_type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            file_path TEXT,
+            start_line INTEGER,
+            end_line INTEGER,
+            properties JSONB NOT NULL DEFAULT '{}'::jsonb,
+            PRIMARY KEY (tenant_id, source_id, node_id)
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_graph_nodes_name ON graph_nodes(tenant_id, source_id, name);",
+        """
+        CREATE TABLE IF NOT EXISTS graph_edges (
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            source_id TEXT NOT NULL REFERENCES data_sources(id) ON DELETE CASCADE,
+            src_node_id TEXT NOT NULL,
+            dst_node_id TEXT NOT NULL,
+            edge_type TEXT NOT NULL,
+            properties JSONB NOT NULL DEFAULT '{}'::jsonb,
+            PRIMARY KEY (tenant_id, source_id, src_node_id, dst_node_id, edge_type)
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_graph_edges_dst ON graph_edges(tenant_id, source_id, dst_node_id);",
         """
         CREATE TABLE IF NOT EXISTS chat_sessions (
             id TEXT PRIMARY KEY,
@@ -301,11 +337,43 @@ def get_sqlite_schema_statements() -> List[str]:
             message TEXT NOT NULL DEFAULT '',
             error_detail TEXT,
             created_by TEXT,
+            config TEXT NOT NULL DEFAULT '{}',
+            stats TEXT NOT NULL DEFAULT '{}',
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            started_at TEXT,
+            finished_at TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
         """,
         "CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_tenant ON ingestion_jobs(tenant_id, created_at DESC);",
+        """
+        CREATE TABLE IF NOT EXISTS graph_nodes (
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            source_id TEXT NOT NULL REFERENCES data_sources(id) ON DELETE CASCADE,
+            node_id TEXT NOT NULL,
+            node_type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            file_path TEXT,
+            start_line INTEGER,
+            end_line INTEGER,
+            properties TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (tenant_id, source_id, node_id)
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_graph_nodes_name ON graph_nodes(tenant_id, source_id, name);",
+        """
+        CREATE TABLE IF NOT EXISTS graph_edges (
+            tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+            source_id TEXT NOT NULL REFERENCES data_sources(id) ON DELETE CASCADE,
+            src_node_id TEXT NOT NULL,
+            dst_node_id TEXT NOT NULL,
+            edge_type TEXT NOT NULL,
+            properties TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (tenant_id, source_id, src_node_id, dst_node_id, edge_type)
+        );
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_graph_edges_dst ON graph_edges(tenant_id, source_id, dst_node_id);",
         """
         CREATE TABLE IF NOT EXISTS chat_sessions (
             id TEXT PRIMARY KEY,

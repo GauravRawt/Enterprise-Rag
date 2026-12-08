@@ -103,9 +103,11 @@ def test_pgvector_store_upsert_search_and_delete(client):
                 vectors.append([1.0, 0.0, 0.0, 0.0])
             else:
                 vectors.append([0.0, 1.0, 0.0, 0.0])
-        return np.asarray(vectors, dtype=np.float32)
+        # Pad to the configured column width: PostgreSQL enforces vector(EMBEDDING_DIM)
+        dim = container.settings.embedding_dim
+        return np.pad(np.asarray(vectors, dtype=np.float32), ((0, 0), (0, dim - 4)))
 
-    store = PgVectorStore(db=container.db, embedding_dim=4, embed_fn=deterministic_embed)
+    store = PgVectorStore(db=container.db, embedding_dim=container.settings.embedding_dim, embed_fn=deterministic_embed)
     inserted = store.upsert_chunks(
         tenant_id=tenant.id,
         source_id=source.id,

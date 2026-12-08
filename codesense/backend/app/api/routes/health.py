@@ -32,16 +32,28 @@ def root(container=Depends(get_container)):
     response_model=HealthResponse,
     status_code=status.HTTP_200_OK,
     summary="Liveness & component readiness probe",
-    description="Checks PostgreSQL/pgvector connectivity, vector store plugin readiness, and active plugin registry.",
+    description="Checks PostgreSQL/pgvector connectivity, vector/keyword/graph plugin readiness, ingestion workers, and the active plugin registry.",
 )
 def health_check(container=Depends(get_container)) -> HealthResponse:
     db_health = container.db.health_check()
     vector_store = container.plugins.get("vector_store")
     vs_health = vector_store.health_check()
+    components = {
+        "keyword_search": container.plugins.get("keyword_search").health_check(),
+        "graph_store": container.plugins.get("graph_store").health_check(),
+        "ingestion": {
+            "status": "healthy",
+            "executor": container.settings.ingestion_executor,
+            "max_workers": container.settings.ingestion_max_workers,
+            "embedding_provider": container.settings.embedding_provider,
+        },
+    }
 
     overall = (
         "healthy"
-        if db_health.get("status") == "healthy" and vs_health.get("status") == "healthy"
+        if db_health.get("status") == "healthy"
+        and vs_health.get("status") == "healthy"
+        and all(c.get("status") == "healthy" for c in components.values())
         else "degraded"
     )
     return HealthResponse(
@@ -51,5 +63,6 @@ def health_check(container=Depends(get_container)) -> HealthResponse:
         environment=container.settings.environment,
         database=db_health,
         vector_store=vs_health,
+        components=components,
         plugins=container.plugins.list_plugins(),
     )

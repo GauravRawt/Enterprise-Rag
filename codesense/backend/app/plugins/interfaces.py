@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Generator, List, Optional, Tuple
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from app.db.models import GraphEdge, GraphNode, SourceFetchResult
 
 
 class IVectorStore(ABC):
@@ -75,6 +78,10 @@ class IKeywordSearch(ABC):
         """Execute lexical search scoped to (tenant_id, source_id)."""
 
     @abstractmethod
+    def invalidate(self, tenant_id: str, source_id: str) -> None:
+        """Drop any cached index for a source so the next search sees freshly indexed chunks."""
+
+    @abstractmethod
     def delete_by_source(self, tenant_id: str, source_id: str) -> None:
         """Remove keyword index for a source."""
 
@@ -92,12 +99,33 @@ class IGraphStore(ABC):
         """Identifier of this graph backend."""
 
     @abstractmethod
-    def upsert_nodes(self, tenant_id: str, source_id: str, nodes: List[Dict[str, Any]]) -> int:
+    def upsert_nodes(self, tenant_id: str, source_id: str, nodes: List["GraphNode"]) -> int:
         """Insert or update graph nodes scoped to (tenant_id, source_id)."""
 
     @abstractmethod
-    def upsert_edges(self, tenant_id: str, source_id: str, edges: List[Dict[str, Any]]) -> int:
+    def upsert_edges(self, tenant_id: str, source_id: str, edges: List["GraphEdge"]) -> int:
         """Insert or update directed graph edges scoped to (tenant_id, source_id)."""
+
+    @abstractmethod
+    def replace_source_graph(
+        self, tenant_id: str, source_id: str, nodes: List["GraphNode"], edges: List["GraphEdge"]
+    ) -> None:
+        """Atomically replace the whole graph partition of a source (used after each ingestion)."""
+
+    @abstractmethod
+    def get_node(self, tenant_id: str, source_id: str, node_id: str) -> Optional[Dict[str, Any]]:
+        """Return one node as a JSON-able dict, or None."""
+
+    @abstractmethod
+    def find_nodes(
+        self,
+        tenant_id: str,
+        source_id: str,
+        query: str,
+        node_types: Optional[List[str]] = None,
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Find nodes by name / qualname / path (exact matches first, then substring)."""
 
     @abstractmethod
     def get_neighbors(
@@ -106,12 +134,32 @@ class IGraphStore(ABC):
         source_id: str,
         node_id: str,
         hops: int = 1,
+        edge_types: Optional[List[str]] = None,
+        direction: str = "both",
     ) -> Dict[str, Any]:
-        """Traverse 1-hop or multi-hop neighborhood around a node."""
+        """Traverse the 1-hop or multi-hop neighborhood around a node."""
 
     @abstractmethod
-    def get_subgraph(self, tenant_id: str, source_id: str, limit: int = 200) -> Dict[str, Any]:
+    def get_callers(self, tenant_id: str, source_id: str, node_id: str, depth: int = 1) -> List[Dict[str, Any]]:
+        """Functions/files with CALLS edges into `node_id` (transitively up to `depth`)."""
+
+    @abstractmethod
+    def get_dependents(self, tenant_id: str, source_id: str, node_id: str, depth: int = 1) -> List[Dict[str, Any]]:
+        """Files that IMPORT `node_id` (a File or Module node), transitively up to `depth`."""
+
+    @abstractmethod
+    def get_subgraph(
+        self,
+        tenant_id: str,
+        source_id: str,
+        limit: int = 200,
+        node_types: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         """Export graph nodes and edges JSON for visualization."""
+
+    @abstractmethod
+    def get_stats(self, tenant_id: str, source_id: str) -> Dict[str, Any]:
+        """Node / edge counts per type."""
 
     @abstractmethod
     def delete_by_source(self, tenant_id: str, source_id: str) -> None:
@@ -161,8 +209,11 @@ class ISourceAdapter(ABC):
         """Canonical source type identifier (e.g. 'github_repo', 'document_upload')."""
 
     @abstractmethod
-    def validate_config(self, config: Dict[str, Any]) -> None:
-        """Validate source configuration before queuing ingestion."""
+    def validate_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Validate source configuration before queuing ingestion; raise `ValueError` with a
+        user-facing message when invalid. Returns the normalized config to persist on the job.
+        """
 
     @abstractmethod
     def fetch_documents(
@@ -170,5 +221,9 @@ class ISourceAdapter(ABC):
         tenant_id: str,
         source_id: str,
         config: Dict[str, Any],
-    ) -> List[Dict[str, Any]]:
-        """Fetch and normalize documents into CanonicalDocument dicts."""
+    ) -> "SourceFetchResult":
+        """Fetch the source's *complete current* document set as `CanonicalDocument`s."""
+
+    @abstractmethod
+    def delete_artifacts(self, tenant_id: str, source_id: str) -> None:
+        """Remove any local files (clones, uploads) kept for the source."""
