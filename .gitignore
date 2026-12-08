@@ -1,0 +1,31 @@
+# Environments
+.env
+.venv/
+env/
+venv/
+ENV/
+
+# Python Cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Application specific runtime data
+/storage/
+/cloned_repo/
+/index/
+codesense/backend/cloned_repo/
+codesense/backend/index/
+codesense/backend/storage/repos/
+codesense/backend/storage/indices/
+codesense/backend/storage/cache/
+codesense/backend/storage/tenants/
+codesense/backend/storage/registry.json
+*.db
+*.sqlite
+*.sqlite3
+.pytest_cache/
+.coverage
+
+# VS Code
+.vscode/
